@@ -147,7 +147,12 @@ struct vhost_net {
 	bool tx_flush;
 	/* Private page frag cache */
 	struct page_frag_cache pf_cache;
+	/* Entry in vhost_net_list */
+	struct list_head node;
 };
+
+static LIST_HEAD(vhost_net_list);
+static DEFINE_MUTEX(vhost_net_list_lock);
 
 static unsigned vhost_net_zcopy_mask __read_mostly;
 
@@ -1399,6 +1404,10 @@ static int vhost_net_open(struct inode *inode, struct file *f)
 	f->private_data = n;
 	page_frag_cache_init(&n->pf_cache);
 
+	mutex_lock(&vhost_net_list_lock);
+	list_add(&n->node, &vhost_net_list);
+	mutex_unlock(&vhost_net_list_lock);
+
 	return 0;
 }
 
@@ -1449,6 +1458,10 @@ static int vhost_net_release(struct inode *inode, struct file *f)
 	struct socket *rx_sock;
 
 	vhost_net_stop(n, &tx_sock, &rx_sock);
+	/* Only after the stop, which can put descriptors back into the ring */
+	mutex_lock(&vhost_net_list_lock);
+	list_del(&n->node);
+	mutex_unlock(&vhost_net_list_lock);
 	vhost_net_flush(n);
 	vhost_dev_stop(&n->dev);
 	vhost_dev_cleanup(&n->dev, true);
@@ -1892,6 +1905,45 @@ static struct miscdevice vhost_net_misc = {
 	.fops = &vhost_net_fops,
 };
 
+static void vhost_net_drop_descs(struct vhost_net *n)
+{
+	struct vhost_net_virtqueue *nvq = &n->vqs[VHOST_NET_VQ_RX];
+	struct vhost_net_buf *rxq = &nvq->rxq;
+	struct socket *sock;
+	int i, tail;
+
+	mutex_lock(&nvq->vq.mutex);
+	sock = vhost_vq_get_backend(&nvq->vq);
+	if (sock && nvq->rx_ring && tun_xsk_tearing_down(sock->file)) {
+		tail = rxq->head;
+		for (i = rxq->head; i < rxq->tail; i++)
+			if (!tun_is_xdp_desc(rxq->queue[i]))
+				rxq->queue[tail++] = rxq->queue[i];
+		rxq->tail = tail;
+	}
+	mutex_unlock(&nvq->vq.mutex);
+}
+
+static int vhost_net_netdev_event(struct notifier_block *nb,
+				  unsigned long event, void *ptr)
+{
+	struct vhost_net *n;
+
+	if (event != NETDEV_XSK_POOL_DISABLE)
+		return NOTIFY_DONE;
+
+	mutex_lock(&vhost_net_list_lock);
+	list_for_each_entry(n, &vhost_net_list, node)
+		vhost_net_drop_descs(n);
+	mutex_unlock(&vhost_net_list_lock);
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block vhost_net_notifier = {
+	.notifier_call = vhost_net_netdev_event,
+};
+
 static int __init vhost_net_init(void)
 {
 	int rc;
@@ -1901,10 +1953,20 @@ static int __init vhost_net_init(void)
 
 	net_zcopy_register(UBUF_TYPE_VHOST, vhost_zerocopy_complete);
 
+	rc = register_netdevice_notifier(&vhost_net_notifier);
+	if (rc)
+		goto err_zcopy;
+
 	rc = misc_register(&vhost_net_misc);
 	if (rc)
-		net_zcopy_register(UBUF_TYPE_VHOST, NULL);
+		goto err_notifier;
 
+	return 0;
+
+err_notifier:
+	unregister_netdevice_notifier(&vhost_net_notifier);
+err_zcopy:
+	net_zcopy_register(UBUF_TYPE_VHOST, NULL);
 	return rc;
 }
 module_init(vhost_net_init);
@@ -1912,6 +1974,7 @@ module_init(vhost_net_init);
 static void __exit vhost_net_exit(void)
 {
 	misc_deregister(&vhost_net_misc);
+	unregister_netdevice_notifier(&vhost_net_notifier);
 	net_zcopy_register(UBUF_TYPE_VHOST, NULL);
 }
 module_exit(vhost_net_exit);
