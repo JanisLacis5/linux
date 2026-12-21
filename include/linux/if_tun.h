@@ -26,6 +26,7 @@ struct socket *tun_get_socket(struct file *);
 struct ptr_ring *tun_get_tx_ring(struct file *file);
 /* Callers must hold the consumer_lock of the ring of file */
 void tun_wake_queue(struct file *file, int consumed);
+bool tun_xsk_tearing_down(struct file *file);
 
 static inline bool tun_is_xdp_frame(void *ptr)
 {
@@ -75,6 +76,11 @@ static inline struct ptr_ring *tun_get_tx_ring(struct file *f)
 }
 
 static inline void tun_wake_queue(struct file *f, int consumed) {}
+
+static inline bool tun_xsk_tearing_down(struct file *f)
+{
+	return false;
+}
 
 static inline bool tun_is_xdp_frame(void *ptr)
 {

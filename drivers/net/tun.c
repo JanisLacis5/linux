@@ -64,6 +64,7 @@
 #include <net/rtnetlink.h>
 #include <net/sock.h>
 #include <net/xdp.h>
+#include <net/xdp_sock_drv.h>
 #include <net/ip_tunnels.h>
 #include <linux/seq_file.h>
 #include <linux/uio.h>
@@ -118,6 +119,17 @@ struct tap_filter {
 
 #define TUN_FLOW_EXPIRE (3 * HZ)
 
+#define TUN_XSK_BATCH 256
+struct tun_xsk {
+	struct xsk_buff_pool *pool;
+	spinlock_t lock; /* Protects XSK pool state, readers and TX batches. */
+	bool tearing_down;
+	u32 nb_descs;
+	u32 descs_processed;
+	u32 readers;
+	struct completion cpy_done;
+};
+
 /* A tun_file connects an open character device to a tuntap netdevice. It
  * also contains all socket related structures (except sock_fprog and tap_filter)
  * to serve as one transmit queue for tuntap device. The sock_fprog and
@@ -151,6 +163,7 @@ struct tun_file {
 	/* Protected by tx_ring.consumer_lock */
 	int cons_cnt;
 	struct xdp_rxq_info xdp_rxq;
+	struct tun_xsk xsk;
 };
 
 struct tun_page {
@@ -591,6 +604,119 @@ static void tun_queue_purge(struct tun_file *tfile)
 	skb_queue_purge(&tfile->sk.sk_error_queue);
 }
 
+static void tun_set_xsk_pool(struct tun_file *tfile, struct xsk_buff_pool *pool)
+{
+	if (!pool)
+		return;
+
+	xsk_pool_set_rxq_info(pool, &tfile->xdp_rxq);
+
+	spin_lock_bh(&tfile->xsk.lock);
+	tfile->xsk.readers = 0;
+	tfile->xsk.pool = pool;
+	tfile->xsk.tearing_down = false;
+	spin_unlock_bh(&tfile->xsk.lock);
+}
+
+static void tun_restore_xsk_pool(struct net_device *dev, struct tun_file *tfile)
+{
+	struct xsk_buff_pool *pool;
+
+	pool = xsk_get_pool_from_qid(dev, tfile->queue_index);
+	/* Copy mode pool has nothing to restore */
+	if (pool && pool->umem->zc) {
+		tun_set_xsk_pool(tfile, pool);
+		if (xsk_uses_need_wakeup(pool))
+			xsk_set_tx_need_wakeup(pool);
+	}
+}
+
+static int __tun_xsk_wakeup(struct tun_file *tfile);
+static int tun_xsk_finish_batch(struct tun_file *tfile)
+{
+	struct xsk_buff_pool *pool = tfile->xsk.pool;
+
+	xsk_tx_completed(pool, tfile->xsk.nb_descs);
+	tfile->xsk.nb_descs = 0;
+
+	/* Don't produce a new batch if tun is being torn down */
+	if (!tfile->xsk.tearing_down)
+		return __tun_xsk_wakeup(tfile);
+	return 0;
+}
+
+static int tun_xsk_complete_desc(struct tun_file *tfile)
+{
+	if (++tfile->xsk.descs_processed == tfile->xsk.nb_descs)
+		return tun_xsk_finish_batch(tfile);
+	return 0;
+}
+
+static void tun_xsk_drain_ring(struct tun_file *tfile)
+{
+	struct ptr_ring *r = &tfile->tx_ring;
+	int pos, n = 0;
+	void *ptr;
+
+	spin_lock_bh(&r->consumer_lock);
+	spin_lock(&r->producer_lock);
+
+	__ptr_ring_zero_tail(r, r->consumer_head);
+
+	for (pos = r->consumer_head; n < r->size && r->queue[pos]; n++)
+		if (++pos >= r->size)
+			pos = 0;
+
+	while (n--) {
+		ptr = __ptr_ring_consume(r);
+		/* Add back the pointer if it is not of type xdp_desc */
+		__ptr_ring_zero_tail(r, r->consumer_head);
+		if (!tun_is_xdp_desc(ptr))
+			__ptr_ring_produce(r, ptr);
+	}
+
+	spin_unlock(&r->producer_lock);
+	spin_unlock_bh(&r->consumer_lock);
+}
+
+static void tun_xsk_notify_disable(struct tun_file *tfile)
+{
+	struct tun_struct *tun = rtnl_dereference(tfile->tun);
+
+	call_netdevice_notifiers(NETDEV_XSK_POOL_DISABLE, tun->dev);
+}
+
+static void tun_clean_xsk_pool(struct tun_file *tfile)
+{
+	bool wait;
+
+	if (!tfile->xsk.pool)
+		return;
+
+	spin_lock_bh(&tfile->xsk.lock);
+	tfile->xsk.tearing_down = true;
+	wait = tfile->xsk.readers != 0;
+	spin_unlock_bh(&tfile->xsk.lock);
+
+	if (wait)
+		wait_for_completion(&tfile->xsk.cpy_done);
+
+	tun_xsk_drain_ring(tfile);
+	tun_xsk_notify_disable(tfile);
+	/*
+	 * vhost may have put descriptors back into the ring
+	 * in the meantime.
+	 */
+	tun_xsk_drain_ring(tfile);
+
+	spin_lock_bh(&tfile->xsk.lock);
+	if (tfile->xsk.nb_descs)
+		tun_xsk_finish_batch(tfile);
+
+	tfile->xsk.pool = NULL;
+	spin_unlock_bh(&tfile->xsk.lock);
+}
+
 static void __tun_detach(struct tun_file *tfile, bool clean)
 {
 	struct tun_file *ntfile;
@@ -607,6 +733,11 @@ static void __tun_detach(struct tun_file *tfile, bool clean)
 	if (tun && !tfile->detached) {
 		u16 index = tfile->queue_index;
 		BUG_ON(index >= tun->numqueues);
+
+		ntfile = rtnl_dereference(tun->tfiles[tun->numqueues - 1]);
+		tun_clean_xsk_pool(tfile);
+		if (ntfile != tfile)
+			tun_clean_xsk_pool(ntfile);
 
 		spin_lock(&tfile->tx_ring.consumer_lock);
 		rcu_assign_pointer(tun->tfiles[index],
@@ -642,6 +773,8 @@ static void __tun_detach(struct tun_file *tfile, bool clean)
 			netif_wake_subqueue(tun->dev, index);
 		spin_unlock(&ntfile->tx_ring.producer_lock);
 		spin_unlock_bh(&ntfile->tx_ring.consumer_lock);
+		if (ntfile != tfile)
+			tun_restore_xsk_pool(tun->dev, ntfile);
 		tun_set_real_num_queues(tun);
 	} else if (tfile->detached && clean) {
 		tun = tun_enable_queue(tfile);
@@ -832,6 +965,7 @@ static int tun_attach(struct tun_struct *tun, struct file *file,
 	rcu_assign_pointer(tun->tfiles[tun->numqueues], tfile);
 	WRITE_ONCE(tun->numqueues, tun->numqueues + 1);
 	tun_set_real_num_queues(tun);
+	tun_restore_xsk_pool(dev, tfile);
 out:
 	return err;
 }
@@ -1236,6 +1370,48 @@ tun_net_get_stats64(struct net_device *dev, struct rtnl_link_stats64 *stats)
 		(unsigned long)atomic_long_read(&tun->rx_frame_errors);
 }
 
+static int tun_xdp_enable_pool(struct net_device *dev,
+			       struct xsk_buff_pool *pool,
+			       u16 qid)
+{
+	struct tun_struct *tun = netdev_priv(dev);
+	struct tun_file *tfile;
+
+	if (qid >= tun->numqueues || !(tun->flags & IFF_NO_PI))
+		return -EINVAL;
+
+	tfile = rtnl_dereference(tun->tfiles[qid]);
+	tun_set_xsk_pool(tfile, pool);
+	tfile->xsk.nb_descs = 0;
+
+	return 0;
+}
+
+static int tun_xdp_disable_pool(struct net_device *dev, u16 qid)
+{
+	struct tun_struct *tun = netdev_priv(dev);
+	struct tun_file *tfile;
+
+	if (qid >= MAX_TAP_QUEUES)
+		return -EINVAL;
+
+	tfile = rtnl_dereference(tun->tfiles[qid]);
+	if (tfile) {
+		tun_clean_xsk_pool(tfile);
+		/* The drain may have emptied a ring that stopped the queue */
+		tun_force_wake_queue(tun, tfile);
+	}
+	return 0;
+}
+
+static int tun_xdp_setup_pool(struct net_device *dev,
+			      struct xsk_buff_pool *pool,
+			      u16 qid)
+{
+	return pool ? tun_xdp_enable_pool(dev, pool, qid) :
+			tun_xdp_disable_pool(dev, qid);
+}
+
 static int tun_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 		       struct netlink_ext_ack *extack)
 {
@@ -1271,6 +1447,8 @@ static int tun_xdp(struct net_device *dev, struct netdev_bpf *xdp)
 	switch (xdp->command) {
 	case XDP_SETUP_PROG:
 		return tun_xdp_set(dev, xdp->prog, xdp->extack);
+	case XDP_SETUP_XSK_POOL:
+		return tun_xdp_setup_pool(dev, xdp->xsk.pool, xdp->xsk.queue_id);
 	default:
 		return -EINVAL;
 	}
@@ -1375,6 +1553,104 @@ static int tun_xdp_tx(struct net_device *dev, struct xdp_buff *xdp)
 	return nxmit;
 }
 
+/*
+ * Should be called under tfile.tx_ring.producer_lock to guarantee
+ * that we can get _budget_ descriptors and they always fit
+ */
+static size_t tun_xsk_produce(struct tun_file *tfile, u32 budget)
+{
+	struct xsk_buff_pool *pool = tfile->xsk.pool;
+	u32 nb_descs;
+	void *ptr;
+	int i;
+
+	nb_descs = xsk_tx_peek_release_desc_batch(pool, budget);
+	if (!nb_descs)
+		return 0;
+	tfile->xsk.nb_descs = nb_descs;
+
+	for (i = 0; i < nb_descs; i++) {
+		ptr = tun_xdp_desc_to_ptr(&pool->tx_descs[i]);
+		if (__ptr_ring_produce(&tfile->tx_ring, ptr))
+			break;
+	}
+
+	return i;
+}
+
+/* Could this be a ptr_ring.h helper? caller must hold ring->producer_lock */
+static int tun_ptr_ring_produce_budget(struct ptr_ring *ring, int cap)
+{
+	int pos, i;
+
+	pos = ring->producer;
+	for (i = 0; i < cap; i++) {
+		/* Concurrent consumers can only free slots, increasing the available budget */
+		if (i == ring->size || data_race(ring->queue[pos++]))
+			break;
+
+		if (pos == ring->size)
+			pos = 0;
+	}
+
+	return i;
+}
+
+static int __tun_xsk_wakeup(struct tun_file *tfile)
+{
+	struct xsk_buff_pool *pool = tfile->xsk.pool;
+	u32 produced, budget;
+
+	if (tfile->xsk.tearing_down || !tfile->xsk.pool)
+		return -EINVAL;
+
+	/* Current batch not finished yet, try later */
+	if (tfile->xsk.nb_descs)
+		return -EAGAIN;
+
+	if (xsk_uses_need_wakeup(pool))
+		xsk_set_tx_need_wakeup(pool);
+
+	spin_lock_bh(&tfile->tx_ring.producer_lock);
+	budget = tun_ptr_ring_produce_budget(&tfile->tx_ring, TUN_XSK_BATCH);
+	produced = tun_xsk_produce(tfile, budget);
+	spin_unlock_bh(&tfile->tx_ring.producer_lock);
+
+	tfile->xsk.descs_processed = 0;
+
+	if (produced) {
+		if (xsk_uses_need_wakeup(pool))
+			xsk_clear_tx_need_wakeup(pool);
+		__tun_xdp_flush_tfile(tfile);
+	}
+
+	return 0;
+}
+
+static int tun_xsk_wakeup(struct net_device *dev, u32 queue_id, u32 flags)
+{
+	struct tun_struct *tun = netdev_priv(dev);
+	struct tun_file *tfile;
+	int err;
+
+	if (queue_id >= tun->numqueues)
+		return -EINVAL;
+
+	rcu_read_lock();
+	tfile = rcu_dereference(tun->tfiles[queue_id]);
+	if (!tfile) {
+		err = -EINVAL;
+		goto done;
+	}
+
+	spin_lock_bh(&tfile->xsk.lock);
+	err = __tun_xsk_wakeup(tfile);
+	spin_unlock_bh(&tfile->xsk.lock);
+done:
+	rcu_read_unlock();
+	return err;
+}
+
 static const struct net_device_ops tap_netdev_ops = {
 	.ndo_init		= tun_net_init,
 	.ndo_uninit		= tun_net_uninit,
@@ -1390,6 +1666,7 @@ static const struct net_device_ops tap_netdev_ops = {
 	.ndo_set_rx_headroom	= tun_set_headroom,
 	.ndo_bpf		= tun_xdp,
 	.ndo_xdp_xmit		= tun_xdp_xmit,
+	.ndo_xsk_wakeup         = tun_xsk_wakeup,
 	.ndo_change_carrier	= tun_net_change_carrier,
 };
 
@@ -2171,7 +2448,7 @@ static ssize_t tun_chr_write_iter(struct kiocb *iocb, struct iov_iter *from)
 static ssize_t tun_put_user_xdp(struct tun_struct *tun,
 				struct tun_file *tfile,
 				void *data, size_t size,
-				struct iov_iter *iter)
+				struct iov_iter *iter, bool umem)
 {
 	int vnet_hdr_sz = 0;
 	ssize_t ret;
@@ -2185,7 +2462,16 @@ static ssize_t tun_put_user_xdp(struct tun_struct *tun,
 			return ret;
 	}
 
-	ret = copy_to_iter(data, size, iter) + vnet_hdr_sz;
+	/*
+	 * The xsk core has already checked that the descriptor lies within
+	 * the umem. The umem is vmapped therefore copy_to_iter() does an
+	 * unnecessary and expensive vmap area lookup for each packet.
+	 */
+	if (umem)
+		ret = _copy_to_iter(data, size, iter);
+	else
+		ret = copy_to_iter(data, size, iter);
+	ret += vnet_hdr_sz;
 
 	preempt_disable();
 	dev_sw_netstats_tx_add(tun->dev, 1, ret);
@@ -2368,6 +2654,39 @@ out:
 	return ptr;
 }
 
+static ssize_t tun_xsk_process_desc(struct tun_struct *tun, struct tun_file *tfile,
+				    struct iov_iter *to, struct xdp_desc *desc)
+{
+	struct xsk_buff_pool *pool;
+	int ret = 0;
+	void *data;
+
+	spin_lock_bh(&tfile->xsk.lock);
+	if (tfile->xsk.tearing_down)
+		goto unlock;
+
+	pool = tfile->xsk.pool;
+	if (!pool)
+		goto unlock;
+
+	tfile->xsk.readers++;
+	spin_unlock_bh(&tfile->xsk.lock);
+
+	data = xsk_buff_raw_get_data(pool, desc->addr);
+	ret = tun_put_user_xdp(tun, tfile, data, desc->len, to, true);
+
+	spin_lock_bh(&tfile->xsk.lock);
+	tfile->xsk.readers--;
+	if (!tfile->xsk.readers && tfile->xsk.tearing_down)
+		complete(&tfile->xsk.cpy_done);
+
+	ret = tun_xsk_complete_desc(tfile) ?: ret;
+
+unlock:
+	spin_unlock_bh(&tfile->xsk.lock);
+	return ret;
+}
+
 static ssize_t tun_do_read(struct tun_struct *tun, struct tun_file *tfile,
 			   struct iov_iter *to,
 			   int noblock, void *ptr)
@@ -2390,8 +2709,12 @@ static ssize_t tun_do_read(struct tun_struct *tun, struct tun_file *tfile,
 	if (tun_is_xdp_frame(ptr)) {
 		struct xdp_frame *xdpf = tun_ptr_to_xdp(ptr);
 
-		ret = tun_put_user_xdp(tun, tfile, xdpf->data, xdpf->len, to);
+		ret = tun_put_user_xdp(tun, tfile, xdpf->data, xdpf->len, to, false);
 		xdp_return_frame(xdpf);
+	} else if (tun_is_xdp_desc(ptr)) {
+		struct xdp_desc *desc = tun_ptr_to_xdp_desc(ptr);
+
+		ret = tun_xsk_process_desc(tun, tfile, to, desc);
 	} else {
 		struct sk_buff *skb = ptr;
 
@@ -3663,6 +3986,8 @@ static int tun_chr_open(struct inode *inode, struct file * file)
 		return -ENOMEM;
 	}
 
+	spin_lock_init(&tfile->xsk.lock);
+	init_completion(&tfile->xsk.cpy_done);
 	mutex_init(&tfile->napi_mutex);
 	RCU_INIT_POINTER(tfile->tun, NULL);
 	tfile->flags = 0;
@@ -3871,6 +4196,11 @@ static int tun_queue_resize(struct tun_struct *tun)
 
 	for (i = 0; i < tun->numqueues; i++) {
 		tfile = rtnl_dereference(tun->tfiles[i]);
+		if (tfile->xsk.pool) {
+			ret = -EOPNOTSUPP;
+			goto free_rings;
+		}
+
 		rings[i] = &tfile->tx_ring;
 	}
 	list_for_each_entry(tfile, &tun->disabled, next)
@@ -3887,6 +4217,7 @@ static int tun_queue_resize(struct tun_struct *tun)
 		}
 	}
 
+free_rings:
 	kfree(rings);
 	return ret;
 }
@@ -4020,6 +4351,21 @@ void tun_wake_queue(struct file *file, int consumed)
 	rcu_read_unlock();
 }
 EXPORT_SYMBOL_GPL(tun_wake_queue);
+
+/* For NETDEV_XSK_POOL_DISABLE handlers, which run under RTNL */
+bool tun_xsk_tearing_down(struct file *file)
+{
+	struct tun_file *tfile;
+
+	ASSERT_RTNL();
+
+	if (file->f_op != &tun_fops)
+		return false;
+
+	tfile = file->private_data;
+	return tfile && tfile->xsk.tearing_down;
+}
+EXPORT_SYMBOL_GPL(tun_xsk_tearing_down);
 
 module_init(tun_init);
 module_exit(tun_cleanup);
