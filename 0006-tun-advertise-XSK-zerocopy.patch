@@ -1,0 +1,31 @@
+From 5e479778820bd832904cc87028cbeffc797630f2 Mon Sep 17 00:00:00 2001
+From: Janis Edvarts Lacis <janislacis06@gmail.com>
+Date: Mon, 21 Dec 2026 20:30:07 +0200
+Subject: [PATCH 6/6] tun: advertise XSK zerocopy
+
+With AF_XDP TX zerocopy and pool teardown handling in place,
+advertise NETDEV_XDP_ACT_XSK_ZEROCOPY on tap devices to allow
+AF_XDP sockets to bind in zerocopy mode.
+
+Signed-off-by: Janis Edvarts Lacis <janislacis06@gmail.com>
+---
+ drivers/net/tun.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+index 11aa87cb4b53..e54d8d491f1a 100644
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c
+@@ -1711,7 +1711,8 @@ static void tun_net_initialize(struct net_device *dev)
+ 		/* Currently tun does not support XDP, only tap does. */
+ 		dev->xdp_features = NETDEV_XDP_ACT_BASIC |
+ 				    NETDEV_XDP_ACT_REDIRECT |
+-				    NETDEV_XDP_ACT_NDO_XMIT;
++				    NETDEV_XDP_ACT_NDO_XMIT |
++				    NETDEV_XDP_ACT_XSK_ZEROCOPY;
+ 
+ 		break;
+ 	}
+-- 
+2.43.0
+

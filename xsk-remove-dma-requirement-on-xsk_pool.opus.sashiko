@@ -1,0 +1,48 @@
+Findings:
+  Critical: 0  High: 0  Medium: 0  Low: 1
+
+  --- Patch [1] xsk: remove dma requirement on xsk_pool ---
+  [Low] xsk: changelog cites tun, but no in-tree driver needs DMA-less zero-copy
+
+
+Inline Review:
+commit ed39058d1500d0ecfcb35d9fe22497e7dd2d01a9
+Author: Janis Edvarts Lacis <janislacis06@gmail.com>
+
+xsk: remove dma requirement on xsk_pool
+
+This removes the check in xp_assign_dev() that fails zero-copy setup
+when the driver has not DMA-mapped the pool. Zero-copy is now granted
+whenever ndo_bpf(XDP_SETUP_XSK_POOL) succeeds.
+
+> diff --git a/net/xdp/xsk_buff_pool.c b/net/xdp/xsk_buff_pool.c
+> index a1951582e5f7..36e5985f25a0 100644
+> --- a/net/xdp/xsk_buff_pool.c
+> +++ b/net/xdp/xsk_buff_pool.c
+> @@ -262,17 +262,10 @@ int xp_assign_dev(struct xsk_buff_pool *pool,
+>       if (err)
+>               goto err_unreg_pool;
+>
+> -     if (!pool->dma_pages) {
+> -             WARN(1, "Driver did not DMA map zero-copy buffers");
+> -             err = -EINVAL;
+> -             goto err_unreg_xsk;
+> -     }
+>       pool->umem->zc = true;
+>       pool->xdp_zc_max_segs = netdev->xdp_zc_max_segs;
+>       return 0;
+
+[Severity: Low]
+Which in-tree user needs this? The changelog uses tun as the
+motivation, but drivers/net/tun.c does not handle XDP_SETUP_XSK_POOL
+at all, and this patch adds no driver code.
+
+All in-tree XDP_SETUP_XSK_POOL implementers still DMA-map the pool,
+or pass the request on to a driver that does. virtio_net calls
+xsk_pool_dma_map() in virtnet_xsk_pool_enable(), and netkit_xsk()
+forwards it to the physical device's ndo_bpf().
+
+So the patch drops a core sanity check and enables nothing in tree.
+Could this go in together with the tun (or other) driver that depends
+on it, or could the changelog at least name the series that does?
+

@@ -1,0 +1,43 @@
+From 89645bab2f106efde39bbab01631cc731cb3b8ee Mon Sep 17 00:00:00 2001
+From: Janis Edvarts Lacis <janislacis06@gmail.com>
+Date: Mon, 21 Dec 2026 15:18:55 +0200
+Subject: [PATCH 1/6] xsk: remove dma requirement on xsk_pool
+
+Software devices such as tun can access UMEM directly without DMA
+mapping its pages. Requiring pool->dma_pages to be populated after
+a successful XDP_SETUP_XSK_POOL prevents such devices from supporting
+AF_XDP zerocopy.
+
+Leave DMA mapping requirements to the driver and rely on the return
+value of ndo_bpf() to determine whether pool setup succeeded.
+
+Signed-off-by: Janis Edvarts Lacis <janislacis06@gmail.com>
+---
+ net/xdp/xsk_buff_pool.c | 7 -------
+ 1 file changed, 7 deletions(-)
+
+diff --git a/net/xdp/xsk_buff_pool.c b/net/xdp/xsk_buff_pool.c
+index a1951582e5f7..36e5985f25a0 100644
+--- a/net/xdp/xsk_buff_pool.c
++++ b/net/xdp/xsk_buff_pool.c
+@@ -262,17 +262,10 @@ int xp_assign_dev(struct xsk_buff_pool *pool,
+ 	if (err)
+ 		goto err_unreg_pool;
+ 
+-	if (!pool->dma_pages) {
+-		WARN(1, "Driver did not DMA map zero-copy buffers");
+-		err = -EINVAL;
+-		goto err_unreg_xsk;
+-	}
+ 	pool->umem->zc = true;
+ 	pool->xdp_zc_max_segs = netdev->xdp_zc_max_segs;
+ 	return 0;
+ 
+-err_unreg_xsk:
+-	xp_disable_drv_zc(pool);
+ err_unreg_pool:
+ 	if (!force_zc)
+ 		err = 0; /* fallback to copy mode */
+-- 
+2.43.0
+

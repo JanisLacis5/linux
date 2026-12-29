@@ -1,0 +1,78 @@
+Findings:
+  Critical: 0  High: 0  Medium: 1  Low: 0
+
+  --- Patch [1] vhost_net: drop xdp descriptors on pool disable ---
+  [Medium] vhost_net: vhost_net_netdev_event() locks every RX vq mutex under RTNL
+
+
+Inline Review:
+commit f0e20f39f8280d59c10eb9cfe499a50a6057dd39
+Author: Janis Edvarts Lacis <janislacis06@gmail.com>
+
+vhost_net: drop xdp descriptors on pool disable
+
+This patch keeps a global list of open vhost_net instances and registers
+a netdevice notifier. On NETDEV_XSK_POOL_DISABLE, the notifier removes
+cached XDP descriptors from the RX batch queue of each instance whose tap
+backend is tearing down its XSK pool.
+
+> diff --git a/drivers/vhost/net.c b/drivers/vhost/net.c
+> index 49fa76d57fb3..a22456b4e48c 100644
+> --- a/drivers/vhost/net.c
+> +++ b/drivers/vhost/net.c
+
+[ ... ]
+
+> @@ -1892,6 +1905,45 @@ static struct miscdevice vhost_net_misc = {
+>       .fops = &vhost_net_fops,
+>  };
+>
+> +static void vhost_net_drop_descs(struct vhost_net *n)
+> +{
+> +     struct vhost_net_virtqueue *nvq = &n->vqs[VHOST_NET_VQ_RX];
+> +     struct vhost_net_buf *rxq = &nvq->rxq;
+> +     struct socket *sock;
+> +     int i, tail;
+> +
+> +     mutex_lock(&nvq->vq.mutex);
+> +     sock = vhost_vq_get_backend(&nvq->vq);
+> +     if (sock && nvq->rx_ring && tun_xsk_tearing_down(sock->file)) {
+
+[ ... ]
+
+> +static int vhost_net_netdev_event(struct notifier_block *nb,
+> +                               unsigned long event, void *ptr)
+> +{
+> +     struct vhost_net *n;
+> +
+> +     if (event != NETDEV_XSK_POOL_DISABLE)
+> +             return NOTIFY_DONE;
+> +
+> +     mutex_lock(&vhost_net_list_lock);
+> +     list_for_each_entry(n, &vhost_net_list, node)
+> +             vhost_net_drop_descs(n);
+> +     mutex_unlock(&vhost_net_list_lock);
+
+[Severity: Medium]
+Is it a problem that this takes the RX vq mutex of every vhost_net
+instance on the host while RTNL is held?
+
+tun raises the event from tun_xsk_notify_disable() with RTNL held. The
+handler never looks at ptr, the netdev the event is for. It also takes
+nvq->vq.mutex before tun_xsk_tearing_down() decides whether the instance
+matters at all.
+
+Unrelated instances hold that mutex for all of handle_rx(), and handle_rx()
+copies into guest memory. If one VMM's guest memory is slow to fault in
+(for example userfaultfd during postcopy migration), the pool disable
+waits on it. RTNL and vhost_net_list_lock stay held for the whole wait.
+That stalls all host network configuration, and also every
+/dev/vhost-net open() and release(). There was no RTNL -> vq.mutex
+dependency before this patch.
+
+Even without a stall, each pool disable now takes one mutex per vhost_net
+instance under RTNL. Could the handler filter on the event netdev, or on
+the tun file or ring, before taking any per-instance lock? A per-tfile
+callback would also avoid the global scan.
+
+Tokens: 1165114 in / 77303 out / 175330 cached

@@ -1,0 +1,253 @@
+Findings:
+  Critical: 0  High: 0  Medium: 4  Low: 4
+
+  --- Patch [1] tun: add AF_XDP TX zerocopy support ---
+  [Medium] tun: NETDEV_XDP_ACT_XSK_ZEROCOPY never advertised, zero-copy TX path unreachable
+  [Medium] tun: tun_clean_xsk_pool() waits under RTNL for user-memory copies
+  [Low] tun: hand-rolled readers/tearing_down/completion guard around XSK copy
+  [Low] tun: tun_xsk_process_desc() silently returns 0 for consumed desc on teardown
+  [Low] tun: lockless plain read of tun->numqueues in tun_xsk_wakeup()
+  [Medium] tun: xsk teardown relies on unhandled NETDEV_XSK_POOL_DISABLE, leaving vhost desc pointers
+  [Medium] tun: XSK descs dropped via tun_ptr_free() never complete the batch, stalling TX
+  [Low] tun: tun_xsk_wakeup() returns -EAGAIN to sendto() while a TX batch is in flight
+
+
+Inline Review:
+commit 0f68802f3afb10e3ad2d97ff9fa4839bdf425fcb
+Author: Janis Edvarts Lacis <janislacis06@gmail.com>
+
+tun: add AF_XDP TX zerocopy support
+
+This commit lets AF_XDP sockets transmit through a tap queue in zero-copy
+mode. It queues XSK descriptor pointers on the tun TX ring and copies the
+data from UMEM when the packet is read.
+
+> diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+> index 431a43537ba4..11aa87cb4b53 100644
+> --- a/drivers/net/tun.c
+> +++ b/drivers/net/tun.c
+
+[ ... ]
+
+> +static void tun_xsk_notify_disable(struct tun_file *tfile)
+> +{
+> +     struct tun_struct *tun = rtnl_dereference(tfile->tun);
+> +
+> +     call_netdevice_notifiers(NETDEV_XSK_POOL_DISABLE, tun->dev);
+> +}
+> +
+> +static void tun_clean_xsk_pool(struct tun_file *tfile)
+> +{
+> +     bool wait;
+> +
+> +     if (!tfile->xsk.pool)
+> +             return;
+> +
+> +     spin_lock_bh(&tfile->xsk.lock);
+> +     tfile->xsk.tearing_down = true;
+> +     wait = tfile->xsk.readers != 0;
+> +     spin_unlock_bh(&tfile->xsk.lock);
+> +
+> +     if (wait)
+> +             wait_for_completion(&tfile->xsk.cpy_done);
+
+[Severity: Medium]
+Can this wait hold RTNL indefinitely?
+
+tun_clean_xsk_pool() runs under RTNL, called from __tun_detach() and from
+ndo_bpf(XDP_SETUP_XSK_POOL). The reader it waits for keeps xsk.readers
+raised across tun_put_user_xdp() -> _copy_to_iter() into a user iov_iter.
+That copy can fault and block for as long as userspace wants, for example
+on a userfaultfd-registered buffer.
+
+wait_for_completion() has no timeout and cannot be interrupted, so
+network configuration across the whole system would stall. Right now
+this can only happen once the zero-copy feature bit mentioned below is
+advertised.
+
+> +
+> +     tun_xsk_drain_ring(tfile);
+> +     tun_xsk_notify_disable(tfile);
+> +     /*
+> +      * vhost may have put descriptors back into the ring
+> +      * in the meantime.
+> +      */
+> +     tun_xsk_drain_ring(tfile);
+> +
+> +     spin_lock_bh(&tfile->xsk.lock);
+> +     if (tfile->xsk.nb_descs)
+> +             tun_xsk_finish_batch(tfile);
+> +
+> +     tfile->xsk.pool = NULL;
+> +     spin_unlock_bh(&tfile->xsk.lock);
+> +}
+
+[Severity: Medium]
+Can vhost_net still hold pointers into pool->tx_descs after this returns?
+
+I couldn't find any handler for NETDEV_XSK_POOL_DISABLE in the tree, and
+tun_xsk_tearing_down() exported further down has no caller.
+vhost_net_buf_produce() batch-consumes ring entries into nvq->rxq->queue,
+so tun_xsk_drain_ring() cannot reach the desc pointers held there.
+
+This function then completes the whole batch and clears xsk.pool, and
+xp_destroy() later frees pool->tx_descs. The next peek in vhost reads
+through the stale pointer:
+
+drivers/vhost/net.c:vhost_net_buf_peek_len() {
+        ...
+        } else if (tun_is_xdp_desc(ptr)) {
+                struct xdp_desc *desc = tun_ptr_to_xdp_desc(ptr);
+
+                return desc->len;
+        ...
+}
+
+That is a use-after-free read. If a new pool is bound before vhost drains
+its batch, the stale descriptors also advance descs_processed for the new
+batch, so that batch finishes at the wrong time.
+
+The commit message says teardown accounts for descriptors returned by
+vhost_net, but no code in the tree returns them.
+
+[ ... ]
+
+> @@ -1271,6 +1436,8 @@ static int tun_xdp(struct net_device *dev, struct netdev_bpf *xdp)
+>       switch (xdp->command) {
+>       case XDP_SETUP_PROG:
+>               return tun_xdp_set(dev, xdp->prog, xdp->extack);
+> +     case XDP_SETUP_XSK_POOL:
+> +             return tun_xdp_setup_pool(dev, xdp->xsk.pool, xdp->xsk.queue_id);
+
+[Severity: Medium]
+Can this case ever be reached?
+
+xp_assign_dev() calls ndo_bpf(XDP_SETUP_XSK_POOL) only if the device's
+xdp_features include NETDEV_XDP_ACT_XSK. tun_net_initialize() still sets
+only NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
+NETDEV_XDP_ACT_NDO_XMIT, and the patch doesn't add
+NETDEV_XDP_ACT_XSK_ZEROCOPY.
+
+So a zero-copy bind fails with -EOPNOTSUPP or silently falls back to copy
+mode. None of the new pool, wakeup or teardown code ever runs, which does
+not match what the commit message describes.
+
+[ ... ]
+
+> @@ -1375,6 +1542,102 @@ static int tun_xdp_tx(struct net_device *dev, struct xdp_buff *xdp)
+>       return nxmit;
+>  }
+>
+> +/*
+> + * should be called under tfile.tx_ring.producer_lock to guarantee
+> + * that we can get _budget_ descriptors and they always fit
+> + */
+> +static size_t tun_xsk_produce(struct tun_file *tfile, u32 budget)
+> +{
+> +     struct xsk_buff_pool *pool = tfile->xsk.pool;
+> +     u32 nb_descs;
+> +     void *ptr;
+> +     int i;
+> +
+> +     nb_descs = xsk_tx_peek_release_desc_batch(pool, budget);
+> +     if (!nb_descs)
+> +             return 0;
+> +     tfile->xsk.nb_descs = nb_descs;
+
+[Severity: Medium]
+What happens to the batch if one of these descriptors is freed through
+tun_ptr_free() instead of being read?
+
+tun_ptr_free() just returns for desc pointers. descs_processed then never
+reaches nb_descs, and tun_xsk_finish_batch() is never called. One trigger
+is shrinking tx_queue_len while a batch is queued: tun_queue_resize() ->
+ptr_ring_resize_multiple_bh(..., tun_ptr_free) drops the entries that no
+longer fit. vhost_net_buf_unproduce() and the tun_recvmsg() out_free path
+drop descriptors the same way.
+
+After that, __tun_xsk_wakeup() returns -EAGAIN on every call. AF_XDP TX
+on that queue stalls, and the umem frames don't go back to userspace
+until the pool is torn down.
+
+[ ... ]
+
+> +static int __tun_xsk_wakeup(struct tun_file *tfile)
+> +{
+> +     struct xsk_buff_pool *pool = tfile->xsk.pool;
+> +     u32 produced, budget;
+> +
+> +     if (tfile->xsk.tearing_down || !tfile->xsk.pool)
+> +             return -EINVAL;
+> +
+> +     /* current batch not finished yet, try later */
+> +     if (tfile->xsk.nb_descs)
+> +             return -EAGAIN;
+
+[Severity: Low]
+Should this return 0 instead of -EAGAIN?
+
+Without XDP_USE_NEED_WAKEUP, cached_tx_need_wakeup stays set. Every
+sendto() then goes through __xsk_sendmsg() -> xsk_wakeup() ->
+ndo_xsk_wakeup() and returns this value to userspace unchanged.
+
+A batch in flight is the normal steady state, so sendto() fails with
+EAGAIN during normal operation, even though tun_xsk_finish_batch() will
+start the next batch anyway. Other drivers return 0 when TX is already in
+progress, i40e_xsk_wakeup() for example.
+
+[ ... ]
+
+> +static int tun_xsk_wakeup(struct net_device *dev, u32 queue_id, u32 flags)
+> +{
+> +     struct tun_struct *tun = netdev_priv(dev);
+> +     struct tun_file *tfile;
+> +     int err;
+> +
+> +     if (queue_id >= tun->numqueues)
+> +             return -EINVAL;
+
+[Severity: Low]
+Should this be READ_ONCE(tun->numqueues)?
+
+ndo_xsk_wakeup runs without RTNL, while __tun_detach() and tun_attach()
+update numqueues with WRITE_ONCE(). That is a data race KCSAN can report.
+The other lockless readers, tun_xdp_xmit() and tun_ebpf_select_queue(),
+already use READ_ONCE().
+
+[ ... ]
+
+> +static ssize_t tun_xsk_process_desc(struct tun_struct *tun, struct tun_file *tfile,
+> +                                 struct iov_iter *to, struct xdp_desc *desc)
+> +{
+> +     struct xsk_buff_pool *pool;
+> +     int ret = 0;
+> +     void *data;
+> +
+> +     spin_lock_bh(&tfile->xsk.lock);
+> +     if (tfile->xsk.tearing_down)
+> +             goto unlock;
+> +
+> +     pool = tfile->xsk.pool;
+> +     if (!pool)
+> +             goto unlock;
+
+[Severity: Low]
+Does this silently drop a descriptor that tun_do_read() has already
+consumed from tx_ring?
+
+If a reader races with pool teardown, ret stays 0. read() or recvmsg()
+then returns a zero-length result instead of an error, and the drop is
+not counted anywhere, for example in tx_dropped.
+
+> +
+> +     tfile->xsk.readers++;
+> +     spin_unlock_bh(&tfile->xsk.lock);
+
+[Severity: Low]
+This isn't a separate bug, but readers, tearing_down and cpy_done make up
+an open-coded guard around the copy. Netdev generally asks for a real
+lock or (S)RCU in place of this kind of guard. tun_set_xsk_pool() also
+resets readers to 0 by hand and never reinitializes cpy_done. The RTNL
+wait and the teardown problems above come from this pattern.
+
+Tokens: 4310192 in / 195002 out / 3755449 cached

@@ -1,0 +1,59 @@
+From 07fa40f291b9f93f95b5c0abe5af5981f8920914 Mon Sep 17 00:00:00 2001
+From: Janis Edvarts Lacis <janislacis06@gmail.com>
+Date: Mon, 21 Dec 2026 15:59:01 +0200
+Subject: [PATCH 2/6] net: add NETDEV_XSK_POOL_DISABLE notification
+
+Consumers of a driver's XSK descriptors may retain references to
+them outside the driver's own queues. These references need to be
+dropped before the backing pool can be released.
+
+Introduce NETDEV_XSK_POOL_DISABLE to allow drivers to notify such
+consumers during pool teardown under RTNL.
+
+Signed-off-by: Janis Edvarts Lacis <janislacis06@gmail.com>
+---
+ include/linux/netdevice.h | 1 +
+ net/core/dev.c            | 2 +-
+ net/core/lock_debug.c     | 1 +
+ 3 files changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index eb88ffa82033..7db4be61e3d3 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -3303,6 +3303,7 @@ enum netdev_cmd {
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_USED,
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_DELTA,
+ 	NETDEV_XDP_FEAT_CHANGE,
++	NETDEV_XSK_POOL_DISABLE,
+ };
+ const char *netdev_cmd_to_name(enum netdev_cmd cmd);
+ 
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 9d08c3a33600..cde80cda62d2 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -1938,7 +1938,7 @@ const char *netdev_cmd_to_name(enum netdev_cmd cmd)
+ 	N(SVLAN_FILTER_PUSH_INFO) N(SVLAN_FILTER_DROP_INFO)
+ 	N(PRE_CHANGEADDR) N(OFFLOAD_XSTATS_ENABLE) N(OFFLOAD_XSTATS_DISABLE)
+ 	N(OFFLOAD_XSTATS_REPORT_USED) N(OFFLOAD_XSTATS_REPORT_DELTA)
+-	N(XDP_FEAT_CHANGE)
++	N(XDP_FEAT_CHANGE) N(XSK_POOL_DISABLE)
+ 	}
+ #undef N
+ 	return "UNKNOWN_NETDEV_EVENT";
+diff --git a/net/core/lock_debug.c b/net/core/lock_debug.c
+index abc4c00728b1..eff647e23904 100644
+--- a/net/core/lock_debug.c
++++ b/net/core/lock_debug.c
+@@ -61,6 +61,7 @@ int netdev_debug_event(struct notifier_block *nb, unsigned long event,
+ 	case NETDEV_OFFLOAD_XSTATS_DISABLE:
+ 	case NETDEV_OFFLOAD_XSTATS_REPORT_USED:
+ 	case NETDEV_OFFLOAD_XSTATS_REPORT_DELTA:
++	case NETDEV_XSK_POOL_DISABLE:
+ 		ASSERT_RTNL();
+ 		break;
+ 
+-- 
+2.43.0
+

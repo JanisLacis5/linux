@@ -1,0 +1,173 @@
+Findings:
+  Critical: 0  High: 1  Medium: 6  Low: 0
+
+  --- Patch [1] tun: add AF_XDP TX zerocopy support ---
+  [Medium] tun: ring shrink drops XSK descriptors without completing their batch
+  [Medium] tun: tun_restore_xsk_pool() leaves TX need-wakeup state cleared
+  [High] tun: AF_XDP descriptor reads omit the required TAP packet header
+  [Medium] tun: tun_ptr_ring_produce_budget() scans free slots on idle TX kicks
+  [Medium] tun: tun_xsk_process_desc() takes two shared locks per descriptor
+  [Medium] tun: tun_clean_xsk_pool() waits under RTNL for faultable copies
+  [Medium] tun: vhost_net_buf_unproduce() drops XSK descriptors without completion
+
+
+Inline Review:
+commit c2f89289c0fb6068a4b8d6f6da2aa7f40987ea99
+Author: Janis Edvarts Lacis <janislacis06@gmail.com>
+
+tun: add AF_XDP TX zerocopy support
+
+This commit queues AF_XDP descriptors on the TAP transmit ring and copies
+packet data directly from UMEM when a reader consumes a descriptor.
+The following commit "tun: advertise XSK zerocopy" enables this path.
+
+> diff --git a/drivers/net/tun.c b/drivers/net/tun.c
+> index 431a43537ba4..11aa87cb4b53 100644
+> --- a/drivers/net/tun.c
+> +++ b/drivers/net/tun.c
+
+[ ... ]
+
+> +static void tun_restore_xsk_pool(struct net_device *dev, struct tun_file *tfile)
+> +{
+> +     struct xsk_buff_pool *pool;
+> +
+> +     pool = xsk_get_pool_from_qid(dev, tfile->queue_index);
+> +     /* copy mode pool has nothing to restore */
+> +     if (pool && pool->umem->zc)
+> +             tun_set_xsk_pool(tfile, pool);
+> +}
+
+[Severity: Medium]
+Should tun_restore_xsk_pool() rearm the TX wakeup request for sockets
+using XDP_USE_NEED_WAKEUP?
+
+If a queue is detached with a batch outstanding, __tun_xsk_wakeup() has
+already cleared cached_tx_need_wakeup.  Teardown completes the batch
+without refilling it, and reattachment leaves the flag clear.
+
+On a TX-only socket, even sendmsg() then returns success without calling
+the driver.  There is no batch left to restart TX.
+
+[ ... ]
+
+> +     spin_lock_bh(&tfile->xsk.lock);
+> +     tfile->xsk.tearing_down = true;
+> +     wait = tfile->xsk.readers != 0;
+> +     spin_unlock_bh(&tfile->xsk.lock);
+> +
+> +     if (wait)
+> +             wait_for_completion(&tfile->xsk.cpy_done);
+
+[Severity: Medium]
+Can a page fault in a TAP reader keep RTNL held indefinitely here?
+
+tun_set_queue() holds RTNL across __tun_detach(), and the reader stays
+counted throughout _copy_to_iter().  A delayed fault therefore blocks
+unrelated network configuration until the copy finishes.
+
+Could outstanding readers retain the pool independently so the wait can
+happen outside RTNL?
+
+[ ... ]
+
+> +     nb_descs = xsk_tx_peek_release_desc_batch(pool, budget);
+> +     if (!nb_descs)
+> +             return 0;
+> +     tfile->xsk.nb_descs = nb_descs;
+
+[Severity: Medium]
+What happens to nb_descs if tun_queue_resize() shrinks the ring with a
+batch outstanding?
+
+__ptr_ring_swap_queue() passes excess entries to tun_ptr_free(), which
+ignores XSK descriptors.  Shrinking a ring containing four descriptors to
+two leaves descs_processed unable to reach four.  Subsequent wakeups
+return -EAGAIN until the pool is torn down.
+
+Could the batch be quiesced before shrinking the ring?
+
+> +     for (i = 0; i < nb_descs; i++) {
+> +             ptr = tun_xdp_desc_to_ptr(&pool->tx_descs[i]);
+> +             if (__ptr_ring_produce(&tfile->tx_ring, ptr))
+> +                     break;
+> +     }
+
+[Severity: Medium]
+How is a descriptor accounted for if vhost cannot put it back on the
+ring during a backend change?
+
+CPU0                              CPU1
+handle_rx()
+  vhost_net_buf_produce()
+    prefetch descriptors
+  no guest RX buffers, return
+                                  tun_net_xmit()
+                                    refill vacated slots
+vhost_net_set_backend()
+  vhost_net_buf_unproduce()
+    ptr_ring_unconsume()
+      tun_ptr_free()              <-- descriptor discarded
+
+The missing descriptor never reaches tun_xsk_process_desc(), so the
+batch never completes and further TX stalls until pool teardown.
+
+The follow-up commit "vhost_net: drop xdp descriptors on pool disable"
+only handles pool disablement.  The pool stays active in this case.
+
+[ ... ]
+
+> +     pos = ring->producer;
+> +     /* Concurrent consumers can only free slots, increasing the available budget. */
+> +     while (i < ring->size && !data_race(ring->queue[pos++])) {
+> +             i++;
+> +             if (pos == ring->size)
+> +                     pos = 0;
+> +     }
+
+[Severity: Medium]
+Could the scan be bounded by the amount of pending TX work?
+
+An idle xsk_poll() wakeup scans all 500 slots of an empty default ring
+before checking whether any descriptors are available.  This holds
+producer_lock with bottom halves disabled, delaying ordinary skb and XDP
+producers for a time proportional to the configured queue length.
+
+[ ... ]
+
+> +     tfile->xsk.readers++;
+> +     spin_unlock_bh(&tfile->xsk.lock);
+> +
+> +     data = xsk_buff_raw_get_data(pool, desc->addr);
+> +     ret = tun_put_user_xdp(tun, tfile, data, desc->len, to, true);
+
+[Severity: High]
+Where does the reader get the required tun_pi header when IFF_NO_PI is
+clear?
+
+tun_xdp_enable_pool() accepts this configuration, but tun_put_user_xdp()
+only emits the optional virtio header and the payload.  With no virtio
+header, the reader interprets the first four bytes of the Ethernet frame
+as flags and protocol.
+
+Could zerocopy be rejected for this configuration until the descriptor
+path preserves TAP framing?
+
+> +     spin_lock_bh(&tfile->xsk.lock);
+> +     tfile->xsk.readers--;
+> +     if (!tfile->xsk.readers && tfile->xsk.tearing_down)
+> +             complete(&tfile->xsk.cpy_done);
+> +
+> +     tfile->xsk.descs_processed++;
+> +     if (tfile->xsk.nb_descs == tfile->xsk.descs_processed)
+> +             ret = tun_xsk_finish_batch(tfile) ?: ret;
+
+[Severity: Medium]
+Could the reader accounting be batched while preserving the pool lifetime
+guarantee?
+
+Every descriptor takes xsk.lock twice, even for large batches.  A producer
+on another CPU contends for the same lock, and the last reader holds it
+through completion, the next ring scan, refill and reader notification.
+
+Tokens: 2465425 in / 26245 out / 1663399 cached

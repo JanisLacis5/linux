@@ -1,0 +1,83 @@
+From ba94e711f8333abd7097b9226f28547c7a3f445d Mon Sep 17 00:00:00 2001
+From: Janis Edvarts Lacis <janislacis06@gmail.com>
+Date: Sun, 27 Dec 2026 13:22:42 +0200
+Subject: [RFC PATCH 0/6] tun: add AF_XDP TX zerocopy support for tap
+
+This series implements AF_XDP zerocopy support for the tap driver. Some
+inspiration was taken from an old patch (and comments on it) by
+Yunjian Wang <wangyunjian@huawei.com>.
+Link to the patch:
+    https://lore.kernel.org/netdev/1709118356-133960-1-git-send-email-wangyunjian@huawei.com/
+
+Performance testing was done on an AMD Ryzen 5 5600X host running
+Linux 7.4.0-rc7+ and QEMU 8.2.2. The guest ran Linux 6.8.0-155-generic
+with two vCPUs and a single virtio_net queue pair.
+
+The host ran xdpsock with the following flags:
+    `xdpsock --txonly -i <IFACE> -s {64|512|1024} -b <BATCH_SIZE> -N {-z|-c} -d 13`
+The guest ran `xdp-bench <IFACE> drop` to measure pure
+throughput.
+
+For single-packet batches, zerocopy improves throughput by up to 265%.
+For batch sizes of 32 and above, the improvement ranges from 25% to 36%.
+
+Zerocopy throughput remains relatively insensitive to batch size
+across all tested packet sizes.
+
+Full benchmark result table in Mpps:
++-------+------+------+-------+------+------+-------+------+------+-------+
+|       |         64 B        |        512 B        |        1024 B       |
++-------+------+------+-------+------+------+-------+------+------+-------+
+| batch | copy |  zc  | delta | copy |  zc  | delta | copy |  zc  | delta |
++-------+------+------+-------+------+------+-------+------+------+-------+
+|     1 | 0.83 | 2.90 | +252% | 0.79 | 2.88 | +264% | 0.76 | 2.77 | +265% |
+|     8 | 1.96 | 2.79 |  +42% | 1.90 | 2.87 |  +51% | 1.74 | 2.75 |  +58% |
+|    16 | 2.13 | 2.91 |  +37% | 2.07 | 2.87 |  +39% | 1.93 | 2.75 |  +42% |
+|    32 | 2.30 | 2.96 |  +29% | 2.14 | 2.85 |  +33% | 2.02 | 2.75 |  +36% |
+|    64 | 2.28 | 2.92 |  +28% | 2.15 | 2.86 |  +33% | 2.03 | 2.77 |  +36% |
+|   128 | 2.24 | 2.79 |  +25% | 2.14 | 2.85 |  +33% | 2.03 | 2.75 |  +36% |
+|   256 | 2.29 | 2.87 |  +26% | 2.14 | 2.88 |  +34% | 2.03 | 2.76 |  +36% |
++-------+------+------+-------+------+------+-------+------+------+-------+
+
+First patch removes requirement for pool->dma_pages in xsk_buff_pool.
+This is needed for tap support as tap is purely software driver and it
+does not have any DMA mappings. In my opinion removing this seems a more
+correct solution than checking whether the driver has DMA mappings and
+then checking if these mappings are actually mapped as it is driver's
+responsibility to have DMA set up.
+
+Second patch adds support for notifying vhost that xsk pool is being
+removed. The notification is necessary because vhost keeps copies of
+descriptors in its own queue and if xsk pool is being removed, vhost
+has to know to free these descriptors.
+
+Third patch introduces new TUN type and adds the necessary helpers for
+xdp_desc descriptors.
+
+Fourth patch introduces the main logic for AF_XDP TX zerocopy path.
+
+Fifth patch adds support for receiving notifications via netdevice in
+vhost. This can be seen as the continuation for second patch.
+
+Finally, sixth patch adds NETDEV_XDP_ACT_XSK_ZEROCOPY flag to
+xdp_features.
+
+Janis Edvarts Lacis (6):
+  xsk: remove dma requirement on xsk_pool
+  net: add NETDEV_XSK_POOL_DISABLE notification
+  tun: prepare for xdp descriptors in the ring
+  tun: add AF_XDP TX zerocopy support
+  vhost_net: drop xdp descriptors on pool disable
+  tun: advertise XSK zerocopy
+
+ drivers/net/tun.c         | 342 +++++++++++++++++++++++++++++++++++++-
+ drivers/vhost/net.c       |  70 +++++++-
+ include/linux/if_tun.h    |  41 ++++-
+ include/linux/netdevice.h |   1 +
+ net/core/dev.c            |   2 +-
+ net/core/lock_debug.c     |   1 +
+ net/xdp/xsk_buff_pool.c   |   7 -
+ 7 files changed, 447 insertions(+), 17 deletions(-)
+
+-- 
+2.43.0

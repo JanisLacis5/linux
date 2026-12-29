@@ -1,0 +1,78 @@
+Findings:
+  Critical: 0  High: 0  Medium: 0  Low: 2
+
+  --- Patch [1] vhost_net: drop xdp descriptors on pool disable ---
+  [Low] vhost_net: stale teardown flag causes redundant RX cache scans
+  [Low] vhost_net: pool disable locks every unrelated RX queue
+
+
+Inline Review:
+commit f0e20f39f8280d59c10eb9cfe499a50a6057dd39
+Author: Janis Edvarts Lacis <janislacis06@gmail.com>
+
+vhost_net: drop xdp descriptors on pool disable
+
+This commit tracks open vhost_net instances and removes cached XDP
+ descriptors from their receive queues when a tap backend disables its
+XSK pool.
+
+> diff --git a/drivers/vhost/net.c b/drivers/vhost/net.c
+> index 49fa76d57fb3..a22456b4e48c 100644
+> --- a/drivers/vhost/net.c
+> +++ b/drivers/vhost/net.c
+
+[ ... ]
+
+> +static void vhost_net_drop_descs(struct vhost_net *n)
+> +{
+> +     struct vhost_net_virtqueue *nvq = &n->vqs[VHOST_NET_VQ_RX];
+> +     struct vhost_net_buf *rxq = &nvq->rxq;
+> +     struct socket *sock;
+> +     int i, tail;
+> +
+> +     mutex_lock(&nvq->vq.mutex);
+> +     sock = vhost_vq_get_backend(&nvq->vq);
+> +     if (sock && nvq->rx_ring && tun_xsk_tearing_down(sock->file)) {
+> +             tail = rxq->head;
+> +             for (i = rxq->head; i < rxq->tail; i++)
+> +                     if (!tun_is_xdp_desc(rxq->queue[i]))
+> +                             rxq->queue[tail++] = rxq->queue[i];
+> +             rxq->tail = tail;
+> +     }
+
+[Severity: Low]
+Should tun_xsk_tearing_down() also check that the pool is still present?
+
+tun_clean_xsk_pool() clears the pool after notifying listeners but leaves
+tearing_down set until another pool is installed.  Disabling a pool on an
+unrelated tap then rescans this backend's receive cache even if it holds
+only ordinary packets.
+
+[ ... ]
+
+> +static int vhost_net_netdev_event(struct notifier_block *nb,
+> +                               unsigned long event, void *ptr)
+> +{
+> +     struct vhost_net *n;
+> +
+> +     if (event != NETDEV_XSK_POOL_DISABLE)
+> +             return NOTIFY_DONE;
+> +
+> +     mutex_lock(&vhost_net_list_lock);
+> +     list_for_each_entry(n, &vhost_net_list, node)
+> +             vhost_net_drop_descs(n);
+> +     mutex_unlock(&vhost_net_list_lock);
+
+[Severity: Low]
+Can the notifier limit the walk to backends associated with the device
+that is disabling its pool?
+
+vhost_net_drop_descs() takes every open instance's receive queue mutex
+before checking the backend.  handle_rx() holds that mutex across its
+receive loop, so teardown can wait for several unrelated busy queues in
+turn while holding both RTNL and vhost_net_list_lock.
+
+That delays unrelated RTNL operations as well as vhost-net opens and
+releases.
+
+Tokens: 2333774 in / 21210 out / 1430881 cached
